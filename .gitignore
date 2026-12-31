@@ -1,0 +1,4 @@
+.DS_Store
+__pycache__/
+# Your own numbers stay on your computer
+data/

@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Analytics numbers: latest, one video, day-7 comparison, checked import."""
+import argparse, csv, fcntl, io, json, os, re, sys
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+A = Path(os.environ.get("STATS_DATA") or Path(__file__).resolve().parent / "data")
+ZONE_NAME = os.environ.get("STATS_TZ") or "America/Toronto"  # where you are: decides what counts as a day
+ZONE = ZoneInfo(ZONE_NAME)
+TABLES = {
+    "account": ["date_checked", "platform", "metric", "value", "window", "source"],
+    "post_stats": ["date_checked", "post_id", "metric", "value", "source"],
+    "posts": ["post_id", "platform", "published_local", "format", "video_id", "has_visual", "topic", "url"],
+}
+KEYS = {"account": ["date_checked", "platform", "metric", "window"],
+        "post_stats": ["date_checked", "post_id", "metric"], "posts": ["post_id"]}
+PLATFORMS = {"instagram", "tiktok", "youtube", "x", "facebook", "linkedin_personal"}
+VIDEO_METRICS = ["views", "likes", "comments", "shares", "saves", "follows",
+                 "avg_watch_seconds", "full_watch_pct", "length_seconds"]
+COUNTS = {"views", "likes", "comments", "replies", "shares", "reposts", "saves", "bookmarks", "follows", "followers", "following", "unfollows"}
+FIRST, LAST = 5, 9  # a reading outside these days is not a day-7 number
+
+class Rejected(Exception):
+    """Nothing was written. Holds one message per problem."""
+
+def now():
+    return datetime.now(ZONE)
+def today():
+    return now().date()
+def rows(n):
+    with open(A / n, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+def video_log():
+    with open(A / "videos.csv", newline="", encoding="utf-8-sig") as f:
+        return {r["video_id"]: r["title"] for r in csv.DictReader(f)}
+def number(s):
+    return Decimal(s) if re.fullmatch(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?", s or "") else None
+def change(new, old):
+    return f"{(new - old).normalize():+f}"
+
+# ---- latest numbers
+def latest(data, keys):
+    out = {}
+    for r in sorted(data, key=lambda r: r["date_checked"]):
+        k = tuple(r[x] for x in keys)
+        cur, prev = out.get(k, (None, None))
+        out[k] = (r, prev if cur and cur["date_checked"] == r["date_checked"] else cur)
+    return out
+def show(r, prev):
+    new, old = number(r["value"]), number(prev["value"]) if prev else None
+    return r["value"] + (f" ({change(new, old)} since {prev['date_checked']})" if None not in (new, old) else "")
+def print_latest():
+    acc = sorted(latest(rows("account.csv"), ["platform", "metric", "window"]).items())
+    dates = [r["date_checked"] for _, (r, _) in acc]
+    usual = max(set(dates), key=dates.count) if dates else ""
+    print(f"ACCOUNTS (checked {usual} unless marked)")
+    for (p, m, w), (r, prev) in acc:
+        day = "" if r["date_checked"] == usual else f", checked {r['date_checked']}"
+        print(f"{p} {m} [{w}] = {show(r, prev)}{day}")
+    print("\nPOSTS")
+    st = latest(rows("post_stats.csv"), ["post_id", "metric"])
+    for p in rows("posts.csv"):
+        vals = [f"{m} {show(r, prev)}" for (i, m), (r, prev) in st.items() if i == p["post_id"]]
+        seen = max((r["date_checked"] for (i, _), (r, _) in st.items() if i == p["post_id"]), default="never")
+        print(f"{p['post_id']} {p['published_local']} {p['topic']}: {', '.join(vals) or 'missing'} (checked {seen})")
+
+# ---- one video, and day 7
+def post_day(post):
+    return date.fromisoformat(post["published_local"][:10])
+def history(post_id, stats):
+    """{metric: {date: value text}}. If a day has two rows, a number beats `missing` and the later number wins."""
+    out = {}
+    for r in stats:
+        if r["post_id"] == post_id:
+            days = out.setdefault(r["metric"], {})
+            d = date.fromisoformat(r["date_checked"])
+            if d not in days or number(r["value"]) is not None: days[d] = r["value"]
+    return out
+def in_order(metrics):
+    return [m for m in VIDEO_METRICS if m in metrics] + sorted(set(metrics) - set(VIDEO_METRICS))
+def table(head, body):
+    body = [[str(c).replace("|", "/") for c in r] for r in body]
+    wide = [max(len(r[i]) for r in [head] + body) for i in range(len(head))]
+    for r in [head, ["-" * w for w in wide]] + body:
+        print("| " + " | ".join(c.ljust(w) for c, w in zip(r, wide)) + " |")
+def print_video(vid):
+    posts, stats, log = rows("posts.csv"), rows("post_stats.csv"), video_log()
+    mine = [p for p in posts if vid in (p["video_id"], p["post_id"])]
+    if not mine and vid not in log: raise Rejected(f"{vid} is not in videos.csv or posts.csv")
+    print(f"{vid} {log.get(vid, '')}".strip())
+    if not mine: print("No post recorded in posts.csv.")
+    for p in mine:
+        print(f"\n{p['post_id']} {p['platform']} {p['format']}, published {p['published_local']}: {p['topic']}\n{p['url']}")
+        h = history(p["post_id"], stats)
+        if not h: print("No numbers recorded."); continue
+        days = sorted({d for v in h.values() for d in v})
+        body = []
+        for m in in_order(h):
+            nums = [n for d in sorted(h[m]) if (n := number(h[m][d])) is not None]
+            body.append([m] + [h[m].get(d, "-") for d in days] + [change(nums[-1], nums[-2]) if len(nums) > 1 else "-"])
+        table(["metric"] + [f"{d} (day {(d - post_day(p)).days})" for d in days] + ["last change"], body)
+    if mine: print("\n- means no row for that day. Last change compares the two newest numbers.")
+def day7(readings, published):
+    """(day, value) nearest day 7 from {date: text}, days 5 to 9 only; a tie takes the later day. None if there is none."""
+    near = [(abs(d - 7), -d, v) for when, v in readings.items()
+            if number(v) is not None and FIRST <= (d := (when - published).days) <= LAST]
+    return (-min(near)[1], min(near)[2]) if near else None
+def print_day7(everything):
+    stats, found = rows("post_stats.csv"), []
+    posts = [p for p in rows("posts.csv") if everything or p["video_id"]]
+    print(f"DAY 7: for each metric, the number checked nearest 7 calendar days after the publishing date in {ZONE_NAME}.\n"
+          f"Only days {FIRST} to {LAST} count. A tie takes the later day. (d8) means checked on day 8. length_seconds is the newest reading.\n")
+    if not posts: print("No videos in posts.csv yet. Use day7 --all to include text posts."); return
+    for p in posts:
+        h, due, got = history(p["post_id"], stats), post_day(p) + timedelta(7), {}
+        for m, readings in h.items():
+            if m == "length_seconds":
+                nums = [v for _, v in sorted(readings.items()) if number(v) is not None]
+                if nums: got[m] = (None, nums[-1])
+            elif today() >= due and (hit := day7(readings, post_day(p))): got[m] = hit
+        found.append((p, due, got))
+    cols = in_order({"views"} | {m for _, _, got in found for m in got})
+    def cell(m, due, got):
+        if m in got: return got[m][1] + (f" (d{got[m][0]})" if got[m][0] is not None else "")
+        return f"due {due}" if today() < due and m != "length_seconds" else "missing"
+    def rank(x):
+        views = x[2].get("views")
+        return x[0]["platform"], -number(views[1]) if views else 1, x[0]["post_id"]
+    found.sort(key=rank)
+    table(["video", "post", "platform", "published"] + cols,
+          [[p["video_id"] or "-", p["post_id"], p["platform"], p["published_local"]] + [cell(m, due, got) for m in cols]
+           for p, due, got in found])
+    counts = {}
+    for p, _, got in found: counts[p["platform"]] = counts.get(p["platform"], 0) + ("views" in got)
+    print("\nPosts with day-7 views: " + ", ".join(f"{k} {n}" for k, n in sorted(counts.items())) + ". A few posts prove nothing.")
+
+# ---- import
+def read_csv(data, name):
+    """Header and [(line, cells)]. Any structural fault rejects the whole file."""
+    try:
+        reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+        got = [(reader.line_num, [c.strip() for c in r]) for r in reader if r]
+    except UnicodeDecodeError: raise Rejected(f"{name} is not UTF-8 text. Save it as a UTF-8 CSV.")
+    except csv.Error as e: raise Rejected(f"{name} is not valid CSV: {e}")
+    if not got: raise Rejected(f"{name} is empty")
+    head, body = got[0][1], got[1:]
+    twice = sorted({c for c in head if head.count(c) > 1})
+    if twice: raise Rejected(f"{name} has repeated columns: {twice}")
+    bad = [f"line {n}: {len(r)} cells, expected {len(head)}" for n, r in body if len(r) != len(head)]
+    if bad: raise Rejected(*bad)
+    return head, body
+def own_format(head, body):
+    kind = max(TABLES, key=lambda t: (set(TABLES[t]) == set(head), len(set(TABLES[t]) & set(head))))
+    unknown, absent = [c for c in head if c not in TABLES[kind]], [c for c in TABLES[kind] if c not in head]
+    if unknown or absent:
+        raise Rejected(f"columns do not match {kind}.csv. Unknown: {unknown or 'none'}. Not there: {absent or 'none'}. "
+                       "For any other file, describe its columns with --map (see README.md).")
+    return kind, [(n, dict(zip(head, r))) for n, r in body]
+def mapped(head, body, path):
+    def once(pairs):
+        if len(dict(pairs)) != len(pairs): raise Rejected("the map names the same thing twice")
+        return dict(pairs)
+    try: m = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=once)
+    except ValueError as e: raise Rejected(f"the map is not valid JSON: {e}")
+    if not isinstance(m, dict) or set(m) - {"table", "columns", "fixed"} or m.get("table") not in list(TABLES) \
+            or not all(isinstance(d, dict) and all(isinstance(v, str) for v in d.values()) for d in (m.get("columns"), m.get("fixed", {}))):
+        raise Rejected('the map needs "table" (account, post_stats or posts), "columns" and optionally "fixed", with text values')
+    kind, cols, fixed = m["table"], m["columns"], m.get("fixed", {})
+    wide = {c: t[7:].strip() for c, t in cols.items() if t.startswith("metric:")}
+    plain = {c: t for c, t in cols.items() if c not in wide and t != "ignore"}
+    targets = list(plain.values()) + list(fixed) + (["metric", "value"] if wide else [])
+    bad = [f"column {c!r} is in the file but not in the map (map it, or set it to \"ignore\")" for c in head if c not in cols]
+    bad += [f"column {c!r} is in the map but not in the file" for c in cols if c not in head]
+    bad += [f"the map uses {t!r}, which is not a {kind}.csv column" for t in targets if t not in TABLES[kind]]
+    bad += [f"the map fills {t!r} {targets.count(t)} times, expected once" for t in TABLES[kind] if targets.count(t) != 1]
+    bad += [f"two columns map to metric {x!r}" for x in sorted(set(wide.values())) if list(wide.values()).count(x) > 1]
+    if bad: raise Rejected(*bad)
+    out = []
+    for n, r in body:
+        cell = dict(zip(head, r))
+        base = {**{t: v.strip() for t, v in fixed.items()}, **{t: cell[c] for c, t in plain.items()}}
+        out += [(n, {**base, "metric": x, "value": cell[c]}) for c, x in wide.items()] if wide else [(n, base)]
+    return kind, out
+def real_day(s):
+    try: d = date.fromisoformat(s)
+    except ValueError: return None
+    return d if d.isoformat() == s else None
+def same_page(url):
+    """The address without tracking extras, so one post cannot be added twice. YouTube and Facebook keep the post's ID in the query."""
+    u = urlsplit(url); q = parse_qs(u.query)
+    return ((u.hostname or "").removeprefix("www."), u.path.rstrip("/"), *(q.get(k, [""])[0] for k in ("v", "story_fbid", "fbid")))
+def fault(kind, r, posts, metrics, videos):
+    """The first thing wrong with one row, or None."""
+    for c, v in r.items():
+        if not v and c != "video_id": return f"{c} is blank"
+        if re.search(r"[\x00-\x1f\x7f]", v): return f"{c} contains a line break or control character"
+    if "platform" in r and r["platform"] not in PLATFORMS: return f"platform {r['platform']!r} is not one of {sorted(PLATFORMS)}"
+    if kind == "posts":
+        try: t = datetime.strptime(r["published_local"], "%Y-%m-%d %H:%M")
+        except ValueError: t = None
+        if not t or t.strftime("%Y-%m-%d %H:%M") != r["published_local"]: return "published_local must look like 2026-12-29 12:00"
+        there = t.replace(tzinfo=ZONE)
+        if there.astimezone(ZoneInfo("UTC")).astimezone(ZONE).replace(tzinfo=None) != t:
+            return f"{r['published_local']} never happened in {ZONE_NAME} (clocks went forward)"
+        if there > now(): return "published_local is in the future"
+        if r["video_id"] and r["video_id"] not in videos: return f"video_id {r['video_id']!r} is not in videos.csv"
+        if r["has_visual"] not in ("yes", "no"): return "has_visual must be yes or no"
+        if r["url"] != "missing" and not re.fullmatch(r"https?://\S+", r["url"]): return "url must start with http:// or https://, or be missing"
+        return None
+    d = real_day(r["date_checked"])
+    if not d: return f"date_checked {r['date_checked']!r} must be a real date like 2026-12-31"
+    if d > today(): return f"date_checked {d} is in the future"
+    if r["metric"] not in metrics:
+        return f"metric {r['metric']!r} has not been used before. Known: {', '.join(sorted(metrics))}. If it is right, add --new-metric {r['metric']}"
+    if kind == "post_stats":
+        if r["post_id"] not in posts: return f"post {r['post_id']!r} is not in posts.csv. Import the post first."
+        if d < post_day(posts[r["post_id"]]): return f"date_checked {d} is before the post was published"
+    v = number(r["value"])
+    if r["value"] != "missing" and v is None: return f"value {r['value']!r} must be a plain number like 1234 or 12.5, or missing"
+    if r["value"].startswith("-") and v == 0: return "value must be 0, not -0"
+    if v is not None and v != v.to_integral_value() and r["metric"] in COUNTS: return f"{r['metric']} must be a whole number"
+    if v is not None and v < 0 and kind == "post_stats": return "value is below 0"
+    if v is not None and v > 100 and r["metric"] == "full_watch_pct": return "full_watch_pct is above 100"
+def import_file(path, map_path=None, new_metrics=()):
+    """Check every row, then append the new ones in a single write. Returns (table, added, already there, missing, notes)."""
+    head, body = read_csv(Path(path).read_bytes(), Path(path).name)
+    if not body: raise Rejected("the file has a header but no rows")
+    kind, incoming = mapped(head, body, map_path) if map_path else own_format(head, body)
+    bad = [f"--new-metric {m!r} must be lower case letters, digits and _" for m in new_metrics if not re.fullmatch(r"[a-z][a-z0-9_]*", m)]
+    if bad: raise Rejected(*bad)
+    with open(A / f"{kind}.csv", "r+b", buffering=0) as f:
+        fcntl.flock(f, fcntl.LOCK_EX)  # two imports at once take turns
+        before = f.read()
+        have, old = read_csv(before, f"{kind}.csv")
+        if have != TABLES[kind]: raise Rejected(f"{kind}.csv does not have its usual header")
+        old = [dict(zip(have, r)) for _, r in old]
+        posts = {p["post_id"]: p for p in (old if kind == "posts" else rows("posts.csv"))}
+        by_url = {same_page(p["url"]): i for i, p in posts.items() if p["url"] != "missing"}
+        metrics = {r["metric"] for r in old if "metric" in r} | set(new_metrics) | set(VIDEO_METRICS if kind == "post_stats" else ())
+        key = lambda r: tuple(r[c] for c in KEYS[kind])
+        seen, add, same = {}, [], 0
+        for r in old: seen.setdefault(key(r), []).append(r)
+        for n, r in incoming:
+            if "value" in r: r["value"] = r["value"] or "missing"
+            if kind == "post_stats": r["post_id"] = by_url.get(same_page(r["post_id"]), r["post_id"]) if "://" in r["post_id"] else r["post_id"]
+            why = fault(kind, r, posts, metrics, video_log() if kind == "posts" else ())
+            if why: bad.append(f"line {n}: {why}"); continue
+            there = seen.setdefault(key(r), [])
+            if kind == "posts":
+                match, clash = r in there, bool(there)
+                if not there and same_page(r["url"]) in by_url: bad.append(f"line {n}: that url is already recorded as {by_url[same_page(r['url'])]}"); continue
+                if r["url"] != "missing": by_url.setdefault(same_page(r["url"]), r["post_id"])
+            else:
+                match = any(o["value"] == r["value"] or None not in (number(o["value"]), number(r["value"]))
+                            and number(o["value"]) == number(r["value"]) for o in there)
+                clash = any(o["value"] != "missing" for o in there)  # a number may follow `missing`, nothing may follow a number
+            if match: same += 1
+            elif clash: bad.append(f"line {n}: {' '.join(key(r))} is already recorded differently ({there[-1].get('value', 'other details')}). Old rows are never changed.")
+            else: there.append(r); add.append((n, r))
+        if kind != "posts":
+            series = lambda r: tuple(r[c] for c in KEYS[kind][1:])
+            running = lambda r: r.get("window", "now") in ("now", "all time")
+            first = {}  # earliest day with a number above 0, per running total
+            for r in old + [r for _, r in add]:
+                if running(r) and (number(r["value"]) or 0) > 0:
+                    first[series(r)] = min(first.get(series(r), "9999"), r["date_checked"])
+            bad += [f"line {n}: 0 contradicts an earlier count for {' '.join(series(r))}. That usually means not synced: write missing."
+                    for n, r in add if running(r) and number(r["value"]) == 0 and first.get(series(r), "9999") < r["date_checked"]]
+        if bad: raise Rejected(*bad)
+        notes = []
+        for n, r in add if kind == "post_stats" else ():
+            v = number(r["value"]); past = [o for o in old + [x for _, x in add] if series(o) == series(r) and o["date_checked"] < r["date_checked"] and number(o["value"]) is not None]
+            last = max(past, key=lambda o: o["date_checked"], default=None)
+            if r["metric"] == "views" and v is not None and last and v < number(last["value"]):
+                notes.append(f"line {n}: {r['post_id']} views fell from {last['value']} to {r['value']}. Added anyway; check for a typing slip.")
+        if add:
+            text = io.StringIO()
+            csv.DictWriter(text, TABLES[kind]).writerows(r for _, r in add)
+            data = (b"" if before.endswith(b"\n") else b"\r\n") + text.getvalue().encode()
+            try:
+                if f.write(data) != len(data): raise OSError("the disk did not take every byte")
+                os.fsync(f.fileno())
+            except BaseException:
+                f.truncate(len(before)); raise
+    return kind, len(add), same, sum(r.get("value") == "missing" for _, r in add), notes
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="stats", description="No command: latest numbers.")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("video", help="every reading for one video").add_argument("id", help="video ID (V01) or post ID (X01)")
+    sub.add_parser("day7", help="compare videos at day 7").add_argument("--all", action="store_true", help="include posts with no video")
+    i = sub.add_parser("import", help="check a CSV and append its rows")
+    i.add_argument("file"); i.add_argument("--map", help="JSON describing another file's columns")
+    i.add_argument("--new-metric", action="append", default=[], metavar="NAME", help="allow a metric name not used before")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "video": print_video(a.id)
+        elif a.cmd == "day7": print_day7(a.all)
+        elif a.cmd == "import":
+            kind, added, same, missing, notes = import_file(a.file, a.map, a.new_metric)
+            print(f"{kind}.csv: added {added} rows ({missing} missing), {same} already there")
+            for line in notes: print("NOTE " + line)
+        else: print_latest()
+    except (Rejected, OSError) as e:
+        why = [str(x) for x in e.args] if isinstance(e, Rejected) else [str(e)]
+        if a.cmd == "import": print("REJECTED. Nothing was written.", file=sys.stderr)
+        for line in why[:20]: print("- " + line, file=sys.stderr)
+        if len(why) > 20: print(f"- and {len(why) - 20} more", file=sys.stderr)
+        return 1
+    return 0
+if __name__ == "__main__": sys.exit(main())

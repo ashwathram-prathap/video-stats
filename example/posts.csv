@@ -1,0 +1,4 @@
+post_id,platform,published_local,format,video_id,has_visual,topic,url
+I01,instagram,2026-03-02 12:00,reel,V01,yes,a made-up first video,https://example.com/i/1
+Y01,youtube,2026-03-02 12:30,short,V01,yes,a made-up first video,https://example.com/y/1
+I02,instagram,2026-03-09 18:00,reel,V02,yes,a made-up second video,https://example.com/i/2
